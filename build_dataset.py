@@ -26,7 +26,7 @@ def split_seeds():
 
     The previous split held out whole seeds, which meant whole *concepts* landed
     in test: 4 of 11 scored test items asked for a series id that appeared
-    nowhere in training. No model can answer those — "medical care" ->
+    nowhere in training. This tests unfamiliar mappings: "medical care" ->
     CUUR0000SAM is a lookup, not something derivable. Every concept now
     contributes at least one phrasing to train; the remaining phrasings are held
     out. So test measures "does it recall the mapping from wording it hasn't
@@ -305,7 +305,7 @@ def render_call(ex):
     `CUUR0000SAF11` makes its errors one-character sibling confusions — SAF11
     (food at home) vs SAF1 (food), SAM (medical care) vs SEMD (hospital
     services). Naming the item makes those errors semantically distinct, and a
-    name is fuzzy-matchable where a code is not. bls_data.items.resolve_item maps
+    complete catalog name is a lookup key. bls_data.items.resolve_item maps
     back to the id deterministically, so a correct name is a correct series by
     construction.
     """
@@ -325,8 +325,8 @@ def format_training_example(ex):
 
     1. mlx_lm cannot mask the prompt on a "text" dataset — it has no way to tell
        prompt from completion. Our data is heavily short-completion (134 prompt
-       tokens vs 19 completion), so 87.7% of the loss was the model re-predicting
-       a system prompt that is identical in every row.
+       tokens vs 19 completion). Roughly 88% of token positions are in the
+       prompt. That does not imply the same fraction of the loss or gradient.
     2. The hand-rolled string omitted Qwen3's empty `<think></think>` block,
        which is the actual mechanism for non-thinking mode. The system prompt
        asked for no reasoning in English instead, which is not the same thing.

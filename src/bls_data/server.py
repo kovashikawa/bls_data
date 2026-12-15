@@ -12,7 +12,7 @@ from fastmcp import FastMCP
 from bls_data.client import BLSClient
 from bls_data.parser import parse_results_to_df
 from bls_data.mapping import load_mapping, resolve_series_ids
-from bls_data.items import resolve_item, resolve_or_candidates, search_items
+from bls_data.items import resolve_or_candidates, search_items
 
 mcp = FastMCP("bls-data-server")
 _client: Optional[BLSClient] = None
@@ -37,6 +37,8 @@ def _series(series_id: Optional[str] = None, item: Optional[str] = None):
     auto-select the top candidate: fetching a sibling series returns
     plausible-looking numbers that are quietly wrong, which is worse than asking.
     """
+    if series_id is not None and item is not None:
+        return None, {"error": "provide only one of series_id or item"}
     if series_id:
         return series_id, None
     if not item:
@@ -58,6 +60,23 @@ def _series(series_id: Optional[str] = None, item: Optional[str] = None):
     }
 
 
+def _fetch_one(series_id, *, start_year=None, end_year=None, catalog=False):
+    """Check every returned chunk before labeling the response with the request ID."""
+    if start_year is not None and end_year is not None and start_year > end_year:
+        raise ValueError("start must not be later than end")
+    data = _get_client().fetch(
+        [series_id], start_year=start_year, end_year=end_year, catalog=catalog
+    )
+    for chunk in data.get("Results", {}).get("series", []):
+        if chunk.get("seriesID") != series_id:
+            raise ValueError(f"BLS series ID mismatch: expected {series_id}, got {chunk.get('seriesID')}")
+        for row in chunk.get("data", []):
+            year = int(row["year"])
+            if (start_year is not None and year < start_year) or (end_year is not None and year > end_year):
+                raise ValueError(f"BLS returned {year} outside requested years")
+    return data
+
+
 @mcp.tool()
 def get_series(item: Optional[str] = None, start: Optional[str] = None,
                end: Optional[str] = None, series_id: Optional[str] = None) -> dict:
@@ -73,9 +92,8 @@ def get_series(item: Optional[str] = None, start: Optional[str] = None,
         series_id, err = _series(series_id, item)
         if err:
             return err
-        client = _get_client()
-        data = client.fetch(
-            [series_id],
+        data = _fetch_one(
+            series_id,
             start_year=int(start) if start else None,
             end_year=int(end) if end else None,
         )
@@ -104,8 +122,7 @@ def get_series_info(item: Optional[str] = None, series_id: Optional[str] = None)
         series_id, err = _series(series_id, item)
         if err:
             return err
-        client = _get_client()
-        data = client.fetch([series_id], catalog=True)
+        data = _fetch_one(series_id, catalog=True)
         series_list = data.get("Results", {}).get("series", [])
         if not series_list:
             return {"error": f"No metadata for {series_id}"}
@@ -231,13 +248,11 @@ def analyze_cpi_seasonality(
         series_id, err = _series(series_id, item)
         if err:
             return err
-        import matplotlib.pyplot as plt
 
         start_year = int(start) if start else datetime.now().year - 10
         end_year = int(end) if end else datetime.now().year
 
-        client = _get_client()
-        data = client.fetch([series_id], start_year=start_year, end_year=end_year)
+        data = _fetch_one(series_id, start_year=start_year, end_year=end_year)
         df = parse_results_to_df(data)
 
         if df.empty:
@@ -269,6 +284,8 @@ def analyze_cpi_seasonality(
                 "p75": round(percentiles.loc[m, 0.75], 3) if m in percentiles.index else None,
                 "current": round(current_vals[m], 3) if m in current_vals.index else None,
             })
+
+        import matplotlib.pyplot as plt
 
         fig, ax = plt.subplots(figsize=(12, 6))
         if not percentiles.empty:

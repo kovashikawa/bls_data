@@ -1,82 +1,43 @@
-"""
-Score a trained adapter on the real held-out test set.
+"""Score one complete tool call per question. Use val for checkpoint selection.
 
-Replaces the ad-hoc eval that produced the "93% on 15 held-out" figure. That
-number was measured against heldout_test.json, which was the *V1* holdout — the
-V2 rebuild reshuffled the split and put all 15 of those seeds into training.
-
-Two eval sets are reported:
-  test_seeds.json  — 15 natural questions, seed-disjoint AND verbatim-disjoint
-                     from train. This is the honest number.
-  test_clean.jsonl — 30 expanded rows; 4 are verbatim-identical to train rows
-                     (shared expansion pools), so they are excluded by default.
-
-Usage:
-    python score.py --adapter models/bls-agent-v3
-    python score.py --adapter models/bls-agent-v3 --compare models/bls-agent-v2
-    python score.py --base-only
+The original test split is now a regression set, not a blind estimate of accuracy.
 """
 
 import argparse
-import ast
 import json
-import re
 from pathlib import Path
+
+from bls_data import items
+from bls_data.calls import parse_call, validated_series_call
+from build_dataset import SYSTEM_PROMPT, render_call
 
 MODEL = "Qwen/Qwen3-1.7B"
 
-# Imported directly now that build_dataset's build runs under a __main__ guard.
-# This previously had to parse the prompt back out of train_clean.jsonl, because
-# importing build_dataset executed the entire build — which also made score.py
-# fail at import time if that file happened not to exist yet.
-from build_dataset import SYSTEM_PROMPT
 
-
-def parse_call(text: str) -> tuple[str, dict] | None:
-    """Extract (tool, args) from model output.
-
-    Uses balanced-paren scanning + ast rather than a greedy regex and a naive
-    split(","), both of which mis-parse quoted values containing commas and any
-    output that wraps the call in prose or a <think> block.
-    """
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    m = re.search(r"([A-Za-z_]\w*)\s*\(", text)
-    if not m:
-        return None
-    name, i, depth = m.group(1), m.end() - 1, 0
-    for j in range(i, len(text)):
-        depth += (text[j] == "(") - (text[j] == ")")
-        if depth == 0:
-            break
-    else:
-        return None
-    try:
-        node = ast.parse(text[m.start():j + 1], mode="eval").body
-        if not isinstance(node, ast.Call):
-            return None
-        args = {kw.arg: ast.literal_eval(kw.value) for kw in node.keywords}
-    except (SyntaxError, ValueError):
-        return None
-    return name, args
+def _gold_ids():
+    # Use official names only, never the runtime resolver or its alias table.
+    names = items.canonical_names()
+    ids = {name: sid for sid, name in names.items()}
+    if len(ids) != len(names):
+        raise ValueError("ambiguous canonical item name")
+    return ids
 
 
 def load_seed_set(path="test_seeds.json"):
-    """Load natural held-out seeds as (question, tool, args).
-
-    Gold is rendered through build_dataset.render_call — the SAME function that
-    builds the training targets — rather than read straight off the seed dict.
-    The seed files store raw `series_id`, but targets name the item, so reading
-    the dict directly compared `item="Hospital and related services"` against
-    `series_id="CUUR0000SEMD"` and scored every correct answer as wrong. Deriving
-    gold from the renderer means the eval format cannot drift from training.
-    """
-    from build_dataset import render_call
-
+    """Check that rendered targets still name the IDs in the original labels."""
+    ids = _gold_ids()
     out = []
-    for s in json.load(open(path)):
-        parsed = parse_call(render_call(s))
-        if parsed:
-            out.append((s["question"], parsed[0], parsed[1]))
+    for seed in json.loads(Path(path).read_text()):
+        parsed = parse_call(render_call(seed))
+        if not parsed:
+            raise ValueError(f"invalid target: {seed!r}")
+        tool, args = parsed
+        raw = args.copy()
+        if "item" in raw:
+            raw["series_id"] = ids[raw.pop("item")]
+        if tool != seed["tool"] or raw != seed["arguments"]:
+            raise ValueError(f"target differs from original label: {seed!r}")
+        out.append((seed["question"], tool, args))
     return out
 
 
@@ -87,14 +48,16 @@ def _qa(row):
 
 
 def load_jsonl_set(path="test_clean.jsonl", exclude_train_dupes=True):
-    rows = [_qa(json.loads(l)) for l in open(path)]
+    rows = [_qa(json.loads(line)) for line in Path(path).read_text().splitlines()]
     if exclude_train_dupes:
-        train = {_qa(json.loads(l)) for l in open("train_clean.jsonl")}
+        train = {_qa(json.loads(line)) for line in Path("train_clean.jsonl").read_text().splitlines()}
         rows = [r for r in rows if r not in train]
     out = []
     for q, gold in rows:
-        if parsed := parse_call(gold):
-            out.append((q, parsed[0], parsed[1]))
+        parsed = parse_call(gold)
+        if not parsed:
+            raise ValueError(f"invalid gold call for {q!r}: {gold!r}")
+        out.append((q, *parsed))
     return out
 
 
@@ -133,34 +96,21 @@ KEY_ARG = {"get_series": "item", "get_series_info": "item",
            "popular_series": "survey", "list_surveys": None}
 
 
-def _canon(key, value):
-    """Compare on the resolved series, not the literal string.
-
-    Targets name the item ("Food at home") rather than the id. What matters is
-    whether the right series gets fetched, so an item that resolves correctly is
-    correct even if cased or punctuated differently. Unresolvable names fall back
-    to the raw string, so a hallucinated item still counts as wrong.
-    """
-    if key != "item":
-        return str(value)
-    import sys
-    sys.path.insert(0, "src")
-    from bls_data.items import resolve_item
-    return resolve_item(str(value)) or f"UNRESOLVED:{value}"
-
-
 def score(outputs, gold, label):
-    """Three metrics, because they fail for different reasons.
-
-    tool   — 6-way tool choice. The easy part; this is what the old "93%" measured.
-    entity — tool + the semantically load-bearing argument (series_id/query/survey),
-             ignoring start/end. Isolates "does it know which series this is?"
-    exact  — every argument identical. Extra hallucinated start/end count as wrong.
-    """
+    """Score tool, entity and typed arguments against independent catalog labels."""
     n = len(gold)
+    if not n or len(outputs) != n:
+        raise ValueError("expected exactly one prediction per question and nonempty gold")
+    ids = _gold_ids()
     tool_ok = entity_ok = exact = 0
+    cpi_hits = cpi_total = 0
+    approved = correct_approvals = 0
+    fetches = sum(tool == "get_series" for _, tool, _ in gold)
     failures = []
-    for out, (q, gt_tool, gt_args) in zip(outputs, gold):
+    for out, (q, gt_tool, gt_args) in zip(outputs, gold, strict=True):
+        sid = ids[gt_args["item"]] if "item" in gt_args else None
+        is_cpi = sid is not None and sid.startswith("CU")
+        cpi_total += is_cpi
         parsed = parse_call(out)
         if parsed is None:
             failures.append((q, gt_tool, gt_args, out.strip()[:80], "unparseable"))
@@ -168,18 +118,27 @@ def score(outputs, gold, label):
         pt, pa = parsed
         t_ok = pt == gt_tool
         k = KEY_ARG.get(gt_tool)
-        e_ok = t_ok and (k is None or _canon(k, pa.get(k)) == _canon(k, gt_args.get(k)))
-        a_ok = t_ok and ({k2: _canon(k2, v) for k2, v in pa.items()}
-                         == {k2: _canon(k2, v) for k2, v in gt_args.items()})
+        expected, predicted = gt_args.copy(), pa.copy()
+        if "item" in expected:
+            expected["item"] = sid
+        if "item" in predicted:
+            predicted["item"] = items.resolve_item(predicted["item"])
+        cpi_hits += is_cpi and predicted.get("item") == sid
+        e_ok = t_ok and (k is None or predicted.get(k) == expected.get(k))
+        a_ok = t_ok and predicted == expected
         tool_ok += t_ok
         entity_ok += e_ok
         exact += a_ok
+        if pt == "get_series" and validated_series_call(q, out):
+            approved += 1
+            correct_approvals += a_ok
         if not a_ok:
             call = f"{pt}({', '.join(f'{k2}={v!r}' for k2, v in pa.items())})"
-            why = "wrong tool" if not t_ok else ("wrong entity" if not e_ok else "spurious dates")
+            why = "wrong tool" if not t_ok else ("wrong entity" if not e_ok else "wrong arguments")
             failures.append((q, gt_tool, gt_args, call, why))
     return {"label": label, "n": n, "tool": tool_ok / n, "entity": entity_ok / n,
-            "exact": exact / n, "failures": failures}
+            "exact": exact / n, "cpi_top1": (cpi_hits, cpi_total),
+            "gate": (correct_approvals, approved, fetches), "failures": failures}
 
 
 def report(r):
@@ -187,6 +146,11 @@ def report(r):
     print(f"  tool accuracy  : {r['tool']:.1%}  ({round(r['tool']*r['n'])}/{r['n']})")
     print(f"  entity accuracy: {r['entity']:.1%}  ({round(r['entity']*r['n'])}/{r['n']})")
     print(f"  exact match    : {r['exact']:.1%}  ({round(r['exact']*r['n'])}/{r['n']})")
+    hits, total = r["cpi_top1"]
+    if total:
+        print(f"  CPI ID recall@1: {hits/total:.1%}  ({hits}/{total}, ignoring tool and dates)")
+    correct, approved, fetches = r["gate"]
+    print(f"  optional gate  : {correct} correct of {approved} approved; {fetches} expected get_series")
     if r["failures"]:
         print(f"  failures ({len(r['failures'])}):")
         for q, gtt, gta, got, why in r["failures"]:
