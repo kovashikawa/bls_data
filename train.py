@@ -11,13 +11,9 @@ is actually run and verified here.
 
 Two findings are encoded below because neither is guessable:
 
-  * mask_prompt: True. Our data is short-completion (134 prompt tokens vs 19
-    completion), and the system prompt is identical in every row. Without
-    masking, ~88% of the loss measured preamble reproduction — val loss
-    decoupled from task accuracy because most of the signal was noise. This
-    is a documented failure mode for short-completion SFT (Huerta-Enochian &
-    Ko, EMNLP 2024), not a property of tool calling. Mask the prompt and
-    standard practice works fine: val loss bottoms where accuracy peaks.
+  * mask_prompt: True. The prompt averaged 134 tokens against 19 completion
+    tokens. Masking restricts the objective to the completion. Token counts
+    do not measure how much loss or gradient each part contributed.
   * Checkpoints are selected on val ACCURACY, not val loss and not test
     accuracy. Selecting on test would inflate the number you then report.
 
@@ -40,16 +36,6 @@ MODEL = "Qwen/Qwen3-1.7B"
 DATA_DIR = Path("mlx_data_clean")
 SOURCES = [Path("seed_dataset.py"), Path("build_dataset.py")]
 
-# mask_prompt is the single most important setting here. Our data is heavily
-# short-completion — mean 134 prompt tokens vs 19 completion tokens (generation
-# ratio 0.141), and the system prompt is byte-identical in every row. With
-# mask_prompt off, 87.7% of the loss was the model re-predicting that fixed
-# preamble. That is why train loss looked implausibly low (0.04) and why val
-# loss decoupled from task accuracy: ~88% of val loss was measuring preamble
-# reproduction, not tool-call quality. This is a documented failure mode for
-# short-completion SFT (Huerta-Enochian & Ko, EMNLP 2024), not a property of
-# tool calling.
-#
 # num_layers -1 adapts all 28 transformer blocks; 16 left the first 12 frozen.
 DEFAULTS = dict(iters=800, batch_size=2, num_layers=-1, learning_rate="5e-5",
                 save_every=200, steps_per_eval=200, val_batches=25, seed=0)

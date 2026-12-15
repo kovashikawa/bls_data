@@ -113,35 +113,13 @@ def _catalog() -> dict[str, str]:
 
 
 def resolve_item(item: str) -> Optional[str]:
-    """Map an item name to a series ID, or None if it doesn't resolve.
-
-    Exact (normalised) match first, then a conservative fallback: a unique
-    catalogue entry whose name contains the query, or vice versa. The fallback
-    refuses to guess when it is ambiguous — returning None is better than
-    silently fetching the wrong series.
-    """
+    """Resolve whole names and explicit aliases only. Partial matches are suggestions."""
     cat = _catalog()
     key = _norm(item)
-    if not key:
-        return None
     if key in cat:
         return cat[key]
-    if (target := _ALIASES.get(key)) and (sid := cat.get(_norm(target))):
-        return sid
-
-    # Bare terms usually mean the general category. "tobacco" matches both
-    # "tobacco and smoking products" (the parent) and "tobacco products other
-    # than cigarettes" (a child); the parent is what someone asking about
-    # "tobacco prices" means. Prefer the shortest containing name, and only when
-    # the query is a whole-word prefix of it — so this disambiguates hierarchies
-    # without licensing a guess between unrelated items.
-    words = key.split()
-    prefix_of = sorted((k for k in cat if k.split()[:len(words)] == words), key=len)
-    if prefix_of:
-        return cat[prefix_of[0]]
-
-    contains = [v for k, v in cat.items() if key in k or k in key]
-    return contains[0] if len(set(contains)) == 1 else None
+    target = _ALIASES.get(key)
+    return cat.get(_norm(target)) if target else None
 
 
 class Candidate(NamedTuple):

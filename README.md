@@ -50,12 +50,10 @@ get_series(item="public transport")          # → did_you_mean: [Public transpo
 get_series(series_id="CUUR0000SA0")          # raw IDs still accepted
 ```
 
-Resolution is exact-match first, then an alias table for everyday vocabulary
-(`groceries`, `gas`, `core CPI`, `airfare`, `jobs`), then a whole-word prefix
-preference that favours the general category (`tobacco` → *Tobacco and smoking
-products*). An ambiguous name returns **ranked candidates rather than a guess** —
-fetching a sibling series would return plausible numbers that are wrong. A name
-matching nothing says so.
+I resolve only complete normalized names and explicit aliases such as `groceries`.
+Other inputs return suggestions or an error. `Energy in Chicago` must not fetch
+national energy. Use either an ID or a name, never both. For single-series tools
+I also check the returned IDs and year bounds before reporting data.
 
 `search_series` ranks the 400 US-city-average, not-seasonally-adjusted items by
 BM25 and returns names usable directly as `item=`. Pass `scope="all"` to scan the
@@ -92,9 +90,8 @@ Full writeup of the measurement journey (the leaks, the wrong labels, the
 val-loss trap): [The Measurement Was Harder Than the Model](https://kovashikawa.github.io/ai/projects/distilling-bls-agent/).
 
 ```bash
-python build_dataset.py                        # seeds → splits + mlx_data_clean/
-python train.py --seed 0                       # ~12 min on an M4
-python score.py --adapter models/bls-agent-v10
+python score.py --adapter models/bls-agent-v10 --no-base  # requires mlx-lm
+python experiments_retrieval.py                          # no model needed
 ```
 
 Example output:
@@ -104,35 +101,64 @@ Example output:
 "Analyze seasonality in gas prices."         →  analyze_cpi_seasonality(item="Gasoline (all types)")
 ```
 
-### Results
+### What I measured
 
-43 held-out phrasings — wordings absent from training, though every concept they
-reference appears in it. Mean over **5 training seeds**, ± one sd across seeds.
+I reran the included v10 adapter (seed 0, step 800) with the strict scorer and
+aliases. I used MLX-LM 0.32.2 and Qwen/Qwen3-1.7B at
+`70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`, greedy decoding. The 43 original
+questions are regression cases. Their wording was absent from training, but I
+used failures to change the system, including the `healthcare` alias. This is
+one checkpoint, not a new five-seed mean or an estimate for unseen users.
 
-| | tool | entity | exact |
-|---|---|---|---|
-| **fine-tuned** | **99.1% ±1.3** | **94.4% ±1.3** | **94.4% ±1.3** |
-| fine-tuned, with resolver alias table | 99.1% ±1.3 | 96.7% ±1.3 | 96.7% ±1.3 |
-| base Qwen3-1.7B | 72.1% | 9.3% | 9.3% |
-| BM25 over 400 item names, no model | — | — | 84.4% |
+| Task | Adapter and resolver | Raw BM25 |
+|---|---:|---:|
+| Valid call with correct tool | 43/43 | Not applicable |
+| Correct tool and entity | 42/43 | Not applicable |
+| Correct tool and all arguments | 42/43 | Not applicable |
+| First series ID correct, CPI questions only | 31/32 | 27/32 |
 
-- **tool** — correct tool chosen, out of six.
-- **entity** — plus the load-bearing argument (item / query / survey), ignoring dates.
-- **exact** — every argument identical.
+The expanded set includes all 43 originals. I got 62/76 complete calls right,
+including only 20/33 on the added examples. The adapter picked the right tool on 76/76.
+For example, the adapter mapped an explicit energy ID to Education and
+communication. If you already have an ID, pass it directly to the tool.
 
-Quote **94.4%** as the model's figure. The alias row is the same five adapters
-with a better resolver, and its +2.3pp is a single test item whose alias was
-written knowing that item failed; the rest of the alias table moves this eval by
-zero. The last row is the baseline the model has to beat, and does.
+`score.py` accepts one complete keyword call. It compares the predicted item by
+resolved ID, other arguments by typed value, and checks seed targets against
+the original IDs. An invalid call counts as a miss. `experiments_retrieval.py`
+uses the same 32 CPI questions for ID recall, ignoring tool choice and dates.
+BM25 receives the raw question without the adapter's alias table.
+
+My earlier 94.4% and 96.7% figures used the old scorer across five training
+seeds. That spread measures training variability on the same questions, not
+uncertainty over new questions. I need a new, independently labeled set with
+the model, aliases and scoring rules frozen to measure that.
+
+### Before executing a generated call
+
+The adapter produced the same `Energy` call for national energy, energy in
+Chicago and energy excluding gasoline. A resolver cannot recover missing words.
+For a host that automates literal US city average, unadjusted CPI requests, I
+added an optional check against the original question:
+
+```python
+from bls_data.calls import validated_series_call
+
+question = "Show me energy CPI in Chicago from 2023 to 2024."
+output = 'get_series(item="Energy", start="2023", end="2024")'
+assert validated_series_call(question, output) is None
+```
+
+Only dispatch the returned `(tool, arguments)` pair. On `None`, ask for
+confirmation instead of using the raw output. The check recognizes a small set
+of phrasings with a literal catalog name and matching dates. It does not run
+inside ordinary MCP calls, which receive no original question. It approved 14
+of 24 expected `get_series` cases, all correct on this reused set. I used some
+of those phrasings while writing it. The table above scores **before** this check.
 
 ### Design
 
-**Targets are item names, not series IDs.** `get_series(item="Food at home")`, with
-`bls_data.items.resolve_item` mapping to the ID. The catalog is ~400 distinct items
-repeated across area and seasonal-adjustment combinations; restricted to US city
-average NSA, the item name is a unique key. Naming the item makes near-misses
-semantically distinct rather than one character apart, and lets a wrong answer fail
-loudly instead of silently fetching a sibling.
+**Targets are item names, not series IDs.** `get_series(item="Food at home")`
+keeps the ID lookup in code. A valid but unintended name can still be wrong.
 
 **The split holds out phrasings, not concepts.** This is a lookup task — `"medical
 care" → CUUR0000SAM` can only be recalled, not derived — so every concept
@@ -147,12 +173,12 @@ mentions.
 
 **Training config that matters:** `mask_prompt: true` (the data is short-completion
 — 134 prompt tokens against 19 completion, with an identical system prompt every
-row, so unmasked loss is ~88% preamble), LoRA rank 16 across all 28 layers, cosine
+row; roughly 88% of token positions were prompt tokens, not necessarily 88% of loss), LoRA rank 16 across all 28 layers, cosine
 schedule with warmup, 800 iterations, checkpoint selected on val accuracy.
 
 ### Running it yourself
 
-- **Use ≥3 seeds for any comparison.** Run-to-run sd is ~1.3pp. `train.py --seed`.
+- **Report variation across training seeds** with `train.py --seed`.
 - **Score on an otherwise-idle machine.** Evaluating while a training job holds the
   GPU returns different numbers for identical weights; isolated runs are
   byte-identical.

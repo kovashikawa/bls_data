@@ -1,21 +1,7 @@
-"""Can BM25 over 400 item names replace memorising series IDs?
+"""CPI ID recall for raw BM25, not full tool-call accuracy.
 
-Answers three questions:
-  1. Retriever ceiling: given the gold item's own name (oracle), does BM25
-     return the right series ID? Must be ~100% or the index is broken.
-  2. Raw question baseline: no model, no training, no GPU — throw the user's
-     raw question at BM25 and measure recall of the correct series ID.
-  3. Comparison: how close is (2) to the fine-tuned model's 94.4%?
-
-The index covers the 400 US-city-average NSA item names (canonical_names),
-NOT the full 8,103 series_title strings. The 400-item framing comes from the
-observation that the catalogue is ~400 distinct items repeated across area
-and seasonal-adjustment combinations, and item name is a unique key in the
-CUUR0000 namespace.
-
-Only CPI-series seeds are scorable by BM25 — non-CPI seeds (list_surveys,
-popular_series with a survey, search_series with a query) have no item name
-to look up. The reported numbers state the denominator explicitly.
+Use the same CPI questions as score.py. The index also includes labor series,
+but those and questions without a series ID are outside the CPI denominator.
 """
 
 import json
@@ -27,7 +13,7 @@ from collections import Counter
 sys.path.insert(0, "src")
 from bls_data.items import canonical_names
 
-# ── Build BM25 over the 400 item names ──
+# ── Build BM25 over the catalog ──
 ID_TO_NAME = canonical_names()                         # {series_id: item_name}
 NAME_TO_ID = {v: k for k, v in ID_TO_NAME.items()}     # {item_name: series_id}
 
@@ -70,14 +56,15 @@ def bm25(query, k=10, k1=1.5, b=0.75):
 
 
 # ── Load test seeds ──
-seeds = json.load(open("test_seeds.json"))
+with open("test_seeds.json") as src:
+    seeds = json.load(src)
 
 
 def gold_item_name(seed):
     """Return the official item name for a CPI-series seed, or None."""
     sid = seed["arguments"].get("series_id", "")
     if sid.startswith("CU"):
-        return ID_TO_NAME.get(sid)
+        return ID_TO_NAME[sid]
     return None
 
 
@@ -92,18 +79,18 @@ non_cpi = [(s["question"], s["tool"], s["arguments"])
 
 # ── Evaluate ──
 def evaluate(name, queries, k_values=(1, 5, 10)):
-    """Report recall@k for a set of (question, gold_series_id) pairs."""
+    """Report recall@k for each question, including repeated phrasings."""
     recalls = {k: 0 for k in k_values}
     misses = []
-    for q, gold in queries:
-        got = bm25(queries[(q, gold)])
+    for query, gold in queries:
+        got = bm25(query)
         for k in k_values:
             if gold in got[:k]:
                 recalls[k] += 1
         if gold not in got[:5]:
-            misses.append((queries[(q, gold)], gold, ID_TO_NAME.get(gold, "?")))
+            misses.append((query, gold, ID_TO_NAME.get(gold, "?")))
     n = len(queries)
-    parts = [f"recall@1 {recalls[1]/n:5.1%}"]
+    parts = [f"recall@1 {recalls[1]/n:5.1%} ({recalls[1]}/{n})"]
     for k in k_values[1:]:
         parts.append(f"@{k} {recalls[k]/n:5.1%}")
     print(f"  {name:40s} {'  '.join(parts)}   (n={n})")
@@ -111,13 +98,13 @@ def evaluate(name, queries, k_values=(1, 5, 10)):
 
 
 # ── Oracle: the gold item's own name ──
-oracle_queries = {(q, g): ID_TO_NAME.get(g, "") for q, g in cpi_seeds}
+oracle_queries = [(ID_TO_NAME[g], g) for _, g in cpi_seeds]
 # ── Raw: the user's question, no model ──
-raw_queries = {(q, g): q for q, g in cpi_seeds}
+raw_queries = cpi_seeds
 
 print(f"BM25 index: {_N} item names (US city average, NSA + labour-force)\n")
 print(f"Test seeds: {len(seeds)} total — {len(cpi_seeds)} CPI, {len(non_cpi)} non-CPI "
-      f"(list_surveys/popular_series/search_series)\n")
+      f"(excluded)\n")
 
 print("CPI seeds only (BM25 can score these):")
 print("  ORACLE query (the gold item's own name) — retriever ceiling:")
@@ -126,16 +113,7 @@ m_or = evaluate("oracle", oracle_queries)
 print("  RAW question as query — no model, zero-effort baseline:")
 m_raw = evaluate("raw question", raw_queries)
 
-# ── Full-set score (non-CPI seeds are misses by construction) ──
-n_total = len(seeds)
-# CPI results from raw queries
-raw_recall_1 = sum(
-    1 for q, g in cpi_seeds if g in bm25(raw_queries[(q, g)])[:1]
-)
-print(f"\nFull 43-seed set (non-CPI seeds scored as misses):")
-print(f"  {'raw question recall@1':40s} {raw_recall_1/n_total:5.1%}   (n={n_total})")
-
-print(f"\nNon-CPI seeds not scoreable by BM25 ({len(non_cpi)}):")
+print(f"\nNon-CPI seeds excluded ({len(non_cpi)}):")
 for q, tool, args in sorted(non_cpi, key=lambda x: x[1]):
     print(f"  [{tool}] {q}")
 
